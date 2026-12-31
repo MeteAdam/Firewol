@@ -52,6 +52,7 @@ export type MenuRow = { entry: MenuEntryView; index: number; enabled: boolean; d
 
 const ITEM_ONLY = new Set<MenuActionView>(["open", "run_as_administrator", "containing", "copy", "cut", "copy_other", "move_other", "rename", "recycle"]);
 const executable = (path: string) => /^([a-z]:|\\\\)\\.+\.exe$/i.test(path);
+const shortcut = (path: string) => /\.lnk$/i.test(path);
 
 /** Returns whether a visible entry is enabled, or null when it does not apply here and stays hidden. */
 function enabled(action: MenuActionView, context: MenuContext): boolean | null {
@@ -64,8 +65,11 @@ function enabled(action: MenuActionView, context: MenuContext): boolean | null {
   switch (action) {
     case "open": return selected;
     case "run_as_administrator":
-      if (!item?.id || item.directory || context.elevation.mode === "standard" || !executable(item.path)) return null;
-      return idle && (context.elevation.mode === "all_executables" || context.elevation.executables.some((path) => path.toLowerCase() === item.path.toLowerCase()));
+      if (!item?.id || item.directory || context.elevation.mode === "standard" || !(executable(item.path) || shortcut(item.path))) return null;
+      if (context.elevation.mode === "all_executables") return idle;
+      // A shortcut's target is unknown here; the core checks it against the allowlist.
+      if (shortcut(item.path)) return idle && context.elevation.executables.length > 0;
+      return idle && context.elevation.executables.some((path) => path.toLowerCase() === item.path.toLowerCase());
     case "containing": return context.searching ? selected : null;
     case "copy": case "cut": return selected && idle;
     case "copy_other": case "move_other": return context.split ? selected && idle : null;

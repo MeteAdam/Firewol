@@ -539,14 +539,34 @@ fn built_picker(current_executable: &Path) -> Result<PathBuf> {
         .join(PICKER_BUILD_NAME))
 }
 
+/// The most recent copy an earlier install left in `folder`.
+fn newest_picker(folder: &Path) -> Option<PathBuf> {
+    let prefix = format!("{PICKER_NAME}-");
+    fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(&prefix) && name.ends_with(".dll")
+        })
+        .filter_map(|entry| {
+            let info = entry.metadata().ok()?;
+            info.is_file()
+                .then(|| Some((info.modified().ok()?, entry.path())))?
+        })
+        .max()
+        .map(|(_, path)| path)
+}
+
 /// Copies the picker DLL beside the installed program, named by its contents: a loaded DLL is
-/// locked, so a new build can never replace one that programs still have open.
+/// locked, so a new build can never replace one that programs still have open. The installed
+/// program has no build beside it, so it reuses the copy it was installed with.
 pub fn install_picker(current_executable: &Path, folder: &Path) -> Result<PathBuf> {
     let built = built_picker(current_executable)?;
-    ensure!(
-        built.is_file(),
-        "{PICKER_BUILD_NAME} was not built next to Firewol"
-    );
+    if !built.is_file() {
+        return newest_picker(folder)
+            .context("Firewol's file picker DLL is missing. Reinstall Firewol and try again.");
+    }
     let hash: String = digest(&built)?[..4]
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -861,6 +881,50 @@ mod tests {
             probe.registered(SAVE_DIALOG_CLASS).as_deref(),
             Some(r"C:\Other\dialog.dll")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_built_picker_is_copied_and_replaces_older_ones() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let build = fixture.path().join("build");
+        let folder = fixture.path().join("installed");
+        fs::create_dir(&build)?;
+        fs::create_dir(&folder)?;
+        fs::write(build.join(PICKER_BUILD_NAME), b"new build")?;
+        let old = folder.join("firewol-picker-00000000.dll");
+        fs::write(&old, b"old build")?;
+        let installed = install_picker(&build.join(EXECUTABLE_NAME), &folder)?;
+        assert_ne!(installed, old);
+        assert_eq!(fs::read(&installed)?, b"new build");
+        assert!(!old.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_build_the_newest_installed_picker_is_reused() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let older = folder.path().join("firewol-picker-ffffffff.dll");
+        let newer = folder.path().join("firewol-picker-00000000.dll");
+        fs::write(&older, b"older")?;
+        fs::write(&newer, b"newer")?;
+        fs::File::options()
+            .write(true)
+            .open(&older)?
+            .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+        let current = folder.path().join(EXECUTABLE_NAME);
+        assert_eq!(install_picker(&current, folder.path())?, newer);
+        assert!(older.exists() && newer.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn without_any_picker_the_user_is_told_to_reinstall() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        fs::write(folder.path().join("unrelated.dll"), b"x")?;
+        let current = folder.path().join(EXECUTABLE_NAME);
+        let error = install_picker(&current, folder.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("Reinstall Firewol"));
         Ok(())
     }
 

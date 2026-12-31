@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize, IPersistFile, STGM_READWRITE,
 };
 use windows::Win32::UI::Shell::{
-    FCS_FORCEWRITE, FCS_READ, FCSM_ICONFILE, IShellLinkW, PickIconDlg, SHCNE_UPDATEITEM,
-    SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify, SHFOLDERCUSTOMSETTINGS,
-    SHGetSetFolderCustomSettings, ShellLink,
+    FCS_FORCEWRITE, FCS_READ, FCSM_ICONFILE, IShellLinkDataList, IShellLinkW, PickIconDlg,
+    SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify, SHFOLDERCUSTOMSETTINGS,
+    SHGetSetFolderCustomSettings, SLDF_HAS_DARWINID, ShellLink,
 };
 use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
 
@@ -24,6 +24,8 @@ use super::{ItemId, display_path, icons};
 const DEFAULT_LIBRARY: &str = r"%SystemRoot%\System32\shell32.dll";
 const DEFAULT_FOLDER_INDEX: i32 = 3;
 const MAX_PATH: usize = 260;
+/// A Windows command line ends at 32767 characters.
+const MAX_ARGUMENTS: usize = 32768;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -88,6 +90,48 @@ fn open_link(path: &Path, mode_write: bool) -> Result<(IShellLinkW, IPersistFile
     unsafe { file.Load(&HSTRING::from(path.as_os_str()), mode) }
         .with_context(|| format!("Open the shortcut {}", path.display()))?;
     Ok((link, file))
+}
+
+/// A string that fills its buffer may have been cut off.
+fn whole(units: &[u16]) -> Result<String> {
+    let end = units.iter().position(|&unit| unit == 0);
+    let end = end
+        .filter(|&end| end + 1 < units.len())
+        .context("The shortcut's target or arguments are too long")?;
+    String::from_utf16(&units[..end]).context("The shortcut holds text that is not valid Unicode")
+}
+
+/// The program and arguments a shortcut starts. Reads the stored values only, without `Resolve`,
+/// so Windows shows nothing and does not search for a moved target.
+pub(super) fn shortcut_command(path: &Path) -> Result<(PathBuf, String)> {
+    on_sta(|| {
+        let (link, _file) = open_link(path, false)?;
+        // Windows Installer shortcuts store a stand-in path, not the program they start.
+        let flags = unsafe { link.cast::<IShellLinkDataList>()?.GetFlags()? };
+        ensure!(
+            flags & SLDF_HAS_DARWINID.0 as u32 == 0,
+            "Firewol cannot run a Windows Installer shortcut as administrator"
+        );
+        let mut target = [0u16; MAX_PATH];
+        unsafe { link.GetPath(&mut target, std::ptr::null_mut(), 0) }
+            .context("Read the shortcut's target")?;
+        let mut arguments = vec![0u16; MAX_ARGUMENTS];
+        unsafe { link.GetArguments(&mut arguments) }.context("Read the shortcut's arguments")?;
+        Ok((PathBuf::from(whole(&target)?), whole(&arguments)?))
+    })
+}
+
+#[cfg(test)]
+pub(super) fn create_shortcut(path: &Path, target: &Path, arguments: &str) -> Result<()> {
+    on_sta(|| {
+        let link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)? };
+        unsafe { link.SetPath(&HSTRING::from(target.as_os_str()))? };
+        unsafe { link.SetArguments(&HSTRING::from(arguments))? };
+        let file: IPersistFile = link.cast()?;
+        unsafe { file.Save(&HSTRING::from(path.as_os_str()), true)? };
+        Ok(())
+    })
 }
 
 const SHORTCUT_WAIT: Duration = Duration::from_secs(2);

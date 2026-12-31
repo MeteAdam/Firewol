@@ -19,10 +19,10 @@ use windows::Win32::Storage::FileSystem::{
 use windows_core::HSTRING;
 
 use super::elevation::{
-    self, ElevationPolicy, executable_id, system_directory, validate_executable,
+    self, ElevationPolicy, executable_id, is_network_path, system_directory, validate_executable,
 };
 use super::operations::validate_name;
-use super::{ItemId, attributes, display_path, unix_seconds};
+use super::{ItemId, attributes, custom_icon, display_path, unix_seconds};
 use crate::file_identity::information;
 
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -312,10 +312,43 @@ pub fn run_custom(
     Ok(())
 }
 
-/// Starts an allowlisted executable elevated. Blocks until the UAC prompt is answered.
+/// The program a shortcut starts, pinned by identity, and the arguments it passes.
+fn shortcut_program(shortcut: &Path) -> Result<(ItemId, String)> {
+    let (target, arguments) = custom_icon::shortcut_command(Path::new(&display_path(shortcut)))?;
+    ensure!(
+        target.is_absolute()
+            && target
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")),
+        "This shortcut does not point to an .exe file, so it cannot run as administrator"
+    );
+    // Checked before the target is opened: a dead server would hold the click.
+    ensure!(
+        !is_network_path(&target),
+        "Only a program on this PC can run as administrator"
+    );
+    let program = executable_id(&target).with_context(|| {
+        format!(
+            "Open the program this shortcut points to: {}",
+            target.display()
+        )
+    })?;
+    Ok((program, arguments))
+}
+
+/// Starts an allowlisted executable, or the one a shortcut points to, elevated. The policy applies
+/// to the executable itself. Blocks until the UAC prompt is answered.
 pub fn run_as_administrator(program: &ItemId, policy: &ElevationPolicy, owner: HWND) -> Result<()> {
     let (directory, ..) = attributes(&program.verify()?)?;
-    anyhow::ensure!(!directory, "Select an executable file");
+    ensure!(!directory, "Select an executable file");
+    let shortcut = program
+        .path()
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"));
+    if shortcut {
+        let (target, arguments) = shortcut_program(program.path())?;
+        return elevation::launch_command(policy, &target, &arguments, owner);
+    }
     elevation::launch(policy, program, None, owner)
 }
 
@@ -448,6 +481,55 @@ mod tests {
         assert!(folder.starts_with("/D /K") && !folder.contains("/r") && !folder.contains("/t"));
         let item = ownership_command(r"C:\a.txt", Reach::Item);
         assert!(item.starts_with("/D /K") && !item.contains("/r"));
+    }
+
+    #[test]
+    fn a_shortcut_resolves_to_its_program_and_arguments() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let program = fixture.path().join("app.exe");
+        fs::write(&program, "x")?;
+        let shortcut = fixture.path().join("app.lnk");
+        // Longer than GetPath's limit, so a short argument buffer would show.
+        let arguments = format!(r#"--profile "a b" {}"#, "x".repeat(600));
+        custom_icon::create_shortcut(&shortcut, &program, &arguments)?;
+        let (target, passed) = shortcut_program(&shortcut)?;
+        assert_eq!(target.identity(), executable_id(&program)?.identity());
+        assert_eq!(passed, arguments);
+        Ok(())
+    }
+
+    #[test]
+    fn a_shortcut_to_anything_but_a_local_program_is_refused() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let document = fixture.path().join("note.txt");
+        fs::write(&document, "x")?;
+        let missing = fixture.path().join("gone.exe");
+        let targets = [
+            (document.as_path(), "does not point to an .exe"),
+            (fixture.path(), "does not point to an .exe"),
+            (missing.as_path(), "Open the program"),
+        ];
+        for (index, (target, reason)) in targets.into_iter().enumerate() {
+            let shortcut = fixture.path().join(format!("{index}.lnk"));
+            custom_icon::create_shortcut(&shortcut, target, "")?;
+            let error = shortcut_program(&shortcut).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn standard_policy_refuses_a_shortcut() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let program = fixture.path().join("app.exe");
+        fs::write(&program, "x")?;
+        let shortcut = fixture.path().join("app.lnk");
+        custom_icon::create_shortcut(&shortcut, &program, "")?;
+        let policy = ElevationPolicy::new(ElevationMode::Standard, &[])?;
+        let shortcut = ItemId::at(shortcut)?;
+        let error = run_as_administrator(&shortcut, &policy, HWND::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("disabled in Admin settings"));
+        Ok(())
     }
 
     #[test]

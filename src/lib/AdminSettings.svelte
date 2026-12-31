@@ -9,8 +9,8 @@
 
   const MODES = [
     ["standard", "Standard", "Firewol never asks Windows to run a program as administrator."],
-    ["allowlist", "Allowlisted executables", "Run as administrator appears only for the executables listed below."],
-    ["all_executables", "Any executable", "Run as administrator appears for every .exe file. Windows still asks for consent each time."],
+    ["allowlist", "Allowlisted executables", "Run as administrator appears only for the executables listed below and for shortcuts; a shortcut runs only if it points to a listed .exe."],
+    ["all_executables", "Any executable", "Run as administrator appears for every .exe file and shortcuts to them. Windows still asks for consent each time."],
   ] as const;
 
   async function save(patch: SettingsPatch) {
@@ -52,7 +52,7 @@
 {#if confirmAny}
   <div class="confirm" role="alertdialog" aria-label="Allow any executable">
     <strong>Allow any executable to run as administrator?</strong>
-    <span>Every .exe file gets “Run as administrator”. A mistaken click on the consent prompt gives that program full control of this PC.</span>
+    <span>Every .exe file, and every shortcut to one, gets “Run as administrator”. A mistaken click on the consent prompt gives that program full control of this PC.</span>
     <div class="buttons">
       <button class="action primary" onclick={async () => { if (await save({ elevation: { mode: "all_executables", executables: elevation.executables } })) confirmAny = false; }}>Allow any executable</button>
       <button class="action" onclick={() => (confirmAny = false)}>Cancel</button>
